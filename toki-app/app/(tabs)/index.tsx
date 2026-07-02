@@ -53,6 +53,7 @@ import { checkDragonDeath, calculateResurrectCost, resurrectDragon, resetDragon 
 import { purchaseProduct, PRODUCTS } from '../../lib/purchases';
 import { computeFoodPoints } from '../../lib/points-utils';
 import { syncAllToFirestore, syncMealEntryToFirestore, syncPointsToFirestore } from '../../lib/data-sync';
+import { arePointsEnabled } from '../../lib/points-toggle';
 import { loadCustomFoods, mergeFoodsWithCustom, migrateLocalFoodsToGlobal } from '../../lib/custom-foods';
 import { userLogger, logError, flushLogsNow } from '../../lib/user-logger';
 import { isCheatDay, setCheatDay } from '../../lib/cheat-days';
@@ -138,6 +139,35 @@ function getYesterdayLocal(): string {
   const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
+
+type ItemNutritionTotals = {
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+};
+
+const resolveMacroValue = (overrideValue: number | undefined, baseValue: number): number =>
+  typeof overrideValue === 'number' && Number.isFinite(overrideValue) ? overrideValue : baseValue;
+
+const getItemNutritionTotals = (food: FoodItem, itemRef: FoodItemRef): ItemNutritionTotals => {
+  const multiplier = itemRef.multiplier || 1.0;
+  return {
+    calories_kcal: resolveMacroValue(itemRef.calories_kcal, (food.calories_kcal || 0) * multiplier),
+    protein_g: resolveMacroValue(itemRef.protein_g, (food.protein_g || 0) * multiplier),
+    carbs_g: resolveMacroValue(itemRef.carbs_g, (food.carbs_g || 0) * multiplier),
+    fat_g: resolveMacroValue(itemRef.fat_g, (food.fat_g || 0) * multiplier),
+  };
+};
+
+const getItemPointsCost = (food: FoodItem, itemRef: FoodItemRef): number => {
+  const overrideCalories = typeof itemRef.calories_kcal === 'number' && Number.isFinite(itemRef.calories_kcal)
+    ? itemRef.calories_kcal
+    : undefined;
+  const baseCost = computeFoodPoints(food, overrideCalories);
+  const multiplier = overrideCalories !== undefined ? 1.0 : (itemRef.multiplier || 1.0);
+  return Math.round(baseCost * Math.sqrt(multiplier));
+};
 
 // ---- Composant principal ----
 export default function App() {
@@ -474,9 +504,7 @@ export default function App() {
                             console.warn('[Index] ⚠️ Aliment non trouvé pour recalcul points:', itemRef.foodId);
                             return sum;
                           }
-                          const multiplier = itemRef.multiplier || 1.0;
-                          const baseCost = computeFoodPoints(fi);
-                          const cost = Math.round(baseCost * Math.sqrt(multiplier));
+                          const cost = getItemPointsCost(fi, itemRef);
                           return sum + cost;
                         }, 0);
                         totalSpentToday += entryCost;
@@ -694,6 +722,10 @@ export default function App() {
   // Points: charger et créditer quotidiennement (utiliser le profil si disponible)
   useEffect(() => {
     const loadPoints = async () => {
+      if (!arePointsEnabled()) {
+        if (__DEV__) console.log('[Index] ℹ️ Points disabled by feature toggle - skipping loadPoints');
+        return;
+      }
       if (!userProfile || authLoading || !currentUserId) {
         if (__DEV__) console.log('[Index] loadPoints waiting - userProfile:', !!userProfile, 'currentUserId:', currentUserId);
         return;
@@ -775,6 +807,10 @@ export default function App() {
 
   // Recalculer les points après chargement des entrées (pour corriger les incohérences)
   useEffect(() => {
+    if (!arePointsEnabled()) {
+      if (__DEV__) console.log('[Recalc] ℹ️ Points disabled by feature toggle - skipping recalculation useEffect');
+      return;
+    }
     const recalculatePointsFromEntries = async () => {
       if (__DEV__) console.log('[Recalc] Déclenchement recalcul - Conditions:', { 
         userProfile: !!userProfile, 
@@ -846,9 +882,7 @@ export default function App() {
                 if (__DEV__) console.log('[Recalc] Aliment non trouvé:', itemRef.foodId);
                 return sum;
               }
-              const multiplier = itemRef.multiplier || 1.0;
-              const baseCost = computeFoodPoints(fi);
-              const cost = Math.round(baseCost * Math.sqrt(multiplier));
+              const cost = getItemPointsCost(fi, itemRef);
               if (__DEV__) console.log(`[Recalc] ${entry.label || 'Entrée'} - ${fi.name}: ${cost} pts`);
               return sum + cost;
             }, 0);
@@ -1004,7 +1038,10 @@ export default function App() {
 
       // Recalculer les points si nécessaire
       if (userProfile && currentUserId !== 'guest') {
-        setTimeout(async () => {
+        if (!arePointsEnabled()) {
+          if (__DEV__) console.log('[Index] ℹ️ Points disabled - skipping points recalculation after reload');
+        } else {
+          setTimeout(async () => {
           try {
             const today = getTodayLocal();
             const dailyPointsFromProfile = userProfile.dailyPointsBudget || DAILY_POINTS;
@@ -1026,9 +1063,7 @@ export default function App() {
                     console.warn('[Index] ⚠️ Aliment non trouvé pour recalcul points:', itemRef.foodId);
                     return sum;
                   }
-                  const multiplier = itemRef.multiplier || 1.0;
-                  const baseCost = computeFoodPoints(fi);
-                  const cost = Math.round(baseCost * Math.sqrt(multiplier));
+                  const cost = getItemPointsCost(fi, itemRef);
                   return sum + cost;
                 }, 0);
                 totalSpentToday += entryCost;
@@ -1083,7 +1118,8 @@ export default function App() {
           } catch (recalcError) {
             console.error('[Index] ❌ Erreur recalcul points après rechargement:', recalcError);
           }
-        }, 500);
+          }, 500);
+        }
       }
     } catch (error) {
       console.error('[Index] ❌ Erreur rechargement repas:', error);
@@ -1246,10 +1282,8 @@ export default function App() {
                 console.log('[AutoFix] Aliment non trouvé:', itemRef.foodId);
                 return sum;
               }
-              const multiplier = itemRef.multiplier || 1.0;
-              const baseCost = computeFoodPoints(fi);
-              const cost = Math.round(baseCost * Math.sqrt(multiplier));
-              console.log(`[AutoFix] ${entry.label || 'Entrée'} - ${fi.name}: ${cost} pts (base: ${baseCost}, mult: ${multiplier})`);
+              const cost = getItemPointsCost(fi, itemRef);
+              console.log(`[AutoFix] ${entry.label || 'Entrée'} - ${fi.name}: ${cost} pts`);
               return sum + cost;
             }, 0);
             console.log(`[AutoFix] Coût total entrée "${entry.label || entry.id}": ${entryCost} pts`);
@@ -1419,26 +1453,26 @@ export default function App() {
         console.log('[Index] ⚠️ Mode guest, pas de synchronisation Firestore');
       }
       
-      // Calculer et déduire les points si l'entrée a des items
+      // Calculer et déduire les points si l'entrée a des items (si activés)
       let totalPoints = 0;
       if (entry.items && entry.items.length > 0) {
-        const customFoods = await loadCustomFoods(currentUserId !== 'guest' ? currentUserId : undefined);
-        const allFoods = mergeFoodsWithCustom(FOOD_DB, customFoods);
-        
-        totalPoints = entry.items.reduce((sum, itemRef) => {
-          const fi = allFoods.find(f => f.id === itemRef.foodId);
-          if (!fi) {
-            console.warn(`[Index] Aliment non trouvé pour itemRef.foodId: ${itemRef.foodId}`);
-            return sum;
-          }
-          const multiplier = itemRef.multiplier || 1.0;
-          const baseCost = computeFoodPoints(fi);
-          const cost = Math.round(baseCost * Math.sqrt(multiplier));
-          console.log(`[Index] Calcul points: ${fi.name} = ${cost} pts (base: ${baseCost}, mult: ${multiplier})`);
-          return sum + cost;
-        }, 0);
-        
-        console.log(`[Index] Total points calculés pour entrée ${newEntry.id}: ${totalPoints} pts`);
+        if (arePointsEnabled()) {
+          const customFoods = await loadCustomFoods(currentUserId !== 'guest' ? currentUserId : undefined);
+          const allFoods = mergeFoodsWithCustom(FOOD_DB, customFoods);
+          
+          totalPoints = entry.items.reduce((sum, itemRef) => {
+            const fi = allFoods.find(f => f.id === itemRef.foodId);
+            if (!fi) {
+              console.warn(`[Index] Aliment non trouvé pour itemRef.foodId: ${itemRef.foodId}`);
+              return sum;
+            }
+            const cost = getItemPointsCost(fi, itemRef);
+            console.log(`[Index] Calcul points: ${fi.name} = ${cost} pts`);
+            return sum + cost;
+          }, 0);
+          
+          console.log(`[Index] Total points calculés pour entrée ${newEntry.id}: ${totalPoints} pts`);
+        }
         
         // Tracker l'événement analytics
         trackMealLogged({
@@ -1449,45 +1483,47 @@ export default function App() {
           pointsCost: totalPoints,
           hasAiParser: false, // Sera mis à jour si nécessaire
         });
-        
-        // Ne pas déduire de points si c'est un repas cheat
-        if (totalPoints > 0 && !entry.isCheatMeal) {
-          const pointsKey = getPointsKey();
-          const pointsRaw = await AsyncStorage.getItem(pointsKey);
-          const pointsData = pointsRaw ? JSON.parse(pointsRaw) : { balance: 0, lastClaimDate: '' };
-          const newBalance = Math.max(0, pointsData.balance - totalPoints);
-          
-          await AsyncStorage.setItem(pointsKey, JSON.stringify({
-            ...pointsData,
-            balance: newBalance,
-          }));
-          
-          setPoints(newBalance);
-          
-          // Synchroniser les points avec Firestore
-          if (currentUserId !== 'guest') {
-            console.log('[Index] Synchronisation points vers Firestore:', {
-              newBalance,
-              lastClaimDate: pointsData.lastClaimDate,
-              totalPointsEarned,
-            });
-            await syncPointsToFirestore(currentUserId, newBalance, pointsData.lastClaimDate, totalPointsEarned);
-            console.log('[Index] Points synchronisés vers Firestore avec succès');
+
+        if (arePointsEnabled()) {
+          // Ne pas déduire de points si c'est un repas cheat
+          if (totalPoints > 0 && !entry.isCheatMeal) {
+            const pointsKey = getPointsKey();
+            const pointsRaw = await AsyncStorage.getItem(pointsKey);
+            const pointsData = pointsRaw ? JSON.parse(pointsRaw) : { balance: 0, lastClaimDate: '' };
+            const newBalance = Math.max(0, pointsData.balance - totalPoints);
+            
+            await AsyncStorage.setItem(pointsKey, JSON.stringify({
+              ...pointsData,
+              balance: newBalance,
+            }));
+            
+            setPoints(newBalance);
+            
+            // Synchroniser les points avec Firestore
+            if (currentUserId !== 'guest') {
+              console.log('[Index] Synchronisation points vers Firestore:', {
+                newBalance,
+                lastClaimDate: pointsData.lastClaimDate,
+                totalPointsEarned,
+              });
+              await syncPointsToFirestore(currentUserId, newBalance, pointsData.lastClaimDate, totalPointsEarned);
+              console.log('[Index] Points synchronisés vers Firestore avec succès');
+            }
+            
+            await userLogger.info(
+              currentUserId,
+              `Points déduits: -${totalPoints} pts (nouveau solde: ${newBalance})`,
+              'points-calculation',
+              { pointsDeducted: totalPoints, newBalance, previousBalance: pointsData.balance }
+            );
+          } else {
+            await userLogger.warn(
+              currentUserId,
+              `Entrée ajoutée mais aucun point déduit`,
+              'add-entry',
+              { entryId: newEntry.id, items: entry.items }
+            );
           }
-          
-          await userLogger.info(
-            currentUserId,
-            `Points déduits: -${totalPoints} pts (nouveau solde: ${newBalance})`,
-            'points-calculation',
-            { pointsDeducted: totalPoints, newBalance, previousBalance: pointsData.balance }
-          );
-        } else {
-          await userLogger.warn(
-            currentUserId,
-            `Entrée ajoutée mais aucun point déduit`,
-            'add-entry',
-            { entryId: newEntry.id, items: entry.items }
-          );
         }
       } else {
         await userLogger.warn(
@@ -1517,9 +1553,9 @@ export default function App() {
       
       console.log('[Delete] Suppression entrée:', entryToDelete.label, 'ID:', entryId);
 
-      // Calculer le coût en points de cette entrée pour remboursement
+      // Calculer le coût en points de cette entrée pour remboursement (si activé)
       let refundPoints = 0;
-      if (entryToDelete.items && entryToDelete.items.length > 0) {
+      if (arePointsEnabled() && entryToDelete.items && entryToDelete.items.length > 0) {
         // Charger les aliments personnalisés pour le calcul
         const customFoods = await loadCustomFoods(currentUserId !== 'guest' ? currentUserId : undefined);
         const allFoods = mergeFoodsWithCustom(FOOD_DB, customFoods);
@@ -1527,9 +1563,7 @@ export default function App() {
         refundPoints = entryToDelete.items.reduce((sum, itemRef) => {
           const fi = allFoods.find(f => f.id === itemRef.foodId);
           if (!fi) return sum;
-          const multiplier = itemRef.multiplier || 1.0;
-          const baseCost = computeFoodPoints(fi);
-          const cost = Math.round(baseCost * Math.sqrt(multiplier));
+          const cost = getItemPointsCost(fi, itemRef);
           return sum + cost;
         }, 0);
       }
@@ -1539,7 +1573,7 @@ export default function App() {
       setEntries(updated);
       
       // Rembourser les points si nécessaire
-      if (refundPoints > 0) {
+      if (arePointsEnabled() && refundPoints > 0) {
         const newBalance = Math.min(userProfile?.maxPointsCap || MAX_POINTS, points + refundPoints);
         setPoints(newBalance);
         
@@ -1575,7 +1609,7 @@ export default function App() {
       }
       
       // Afficher un message de succès
-      const successMsg = refundPoints > 0 
+      const successMsg = arePointsEnabled() && refundPoints > 0 
         ? `Entrée supprimée. ${refundPoints} point(s) remboursé(s).`
         : 'Entrée supprimée avec succès';
       
@@ -1600,6 +1634,9 @@ export default function App() {
 
   // Fonction pour corriger les points après les changements du système
   const fixPointsBalance = async () => {
+    if (!arePointsEnabled()) {
+      return;
+    }
     if (!userProfile || !currentUserId) {
       console.log('[Index] fixPointsBalance: Pas de profil ou userId');
       return;
@@ -1623,9 +1660,7 @@ export default function App() {
             const entryCost = entry.items.reduce((sum, itemRef) => {
               const fi = allFoods.find(f => f.id === itemRef.foodId);
               if (!fi) return sum;
-              const multiplier = itemRef.multiplier || 1.0;
-              const baseCost = computeFoodPoints(fi);
-              const cost = Math.round(baseCost * Math.sqrt(multiplier));
+              const cost = getItemPointsCost(fi, itemRef);
               return sum + cost;
             }, 0);
             totalSpent += entryCost;
@@ -1681,7 +1716,7 @@ export default function App() {
   };
   
   const spendPoints = async (cost: number) => {
-    if (cost <= 0) return;
+    if (!arePointsEnabled() || cost <= 0) return;
     const newBalance = Math.max(0, points - cost);
     setPoints(newBalance);
     try {
@@ -1693,6 +1728,7 @@ export default function App() {
 
   // Helper pour calculer le coût en points d'une entrée
   const calculateEntryCost = async (entry: MealEntry): Promise<number> => {
+    if (!arePointsEnabled()) return 0;
     if (!entry.items || entry.items.length === 0) return 0;
     
     const customFoods = await loadCustomFoods(currentUserId !== 'guest' ? currentUserId : undefined);
@@ -1701,9 +1737,7 @@ export default function App() {
     return entry.items.reduce((sum, itemRef) => {
       const fi = allFoods.find(f => f.id === itemRef.foodId);
       if (!fi) return sum;
-      const multiplier = itemRef.multiplier || 1.0;
-      const baseCost = computeFoodPoints(fi);
-      const cost = Math.round(baseCost * Math.sqrt(multiplier));
+      const cost = getItemPointsCost(fi, itemRef);
       return sum + cost;
     }, 0);
   };
@@ -1718,7 +1752,7 @@ export default function App() {
       }
 
       // Calculer l'ancien coût
-      const oldCost = await calculateEntryCost(oldEntry);
+      const oldCost = arePointsEnabled() ? await calculateEntryCost(oldEntry) : 0;
       
       // Re-classer le repas avec les items mis à jour
       let classification: { score: number; category: MealEntry['category'] };
@@ -1738,7 +1772,7 @@ export default function App() {
       };
       
       // Calculer le nouveau coût
-      const newCost = await calculateEntryCost(finalEntry);
+      const newCost = arePointsEnabled() ? await calculateEntryCost(finalEntry) : 0;
       
       // Mettre à jour l'entrée dans le state
       const updatedEntries = entries.map(e => e.id === entryId ? finalEntry : e);
@@ -1749,26 +1783,28 @@ export default function App() {
       await AsyncStorage.setItem(entriesKey, JSON.stringify(updatedEntries));
       
       // Ajuster les points (différence entre ancien et nouveau coût)
-      const pointsDifference = newCost - oldCost;
-      if (pointsDifference !== 0) {
-        const pointsKey = getPointsKey();
-        const pointsRaw = await AsyncStorage.getItem(pointsKey);
-        const pointsData = pointsRaw ? JSON.parse(pointsRaw) : { balance: 0, lastClaimDate: '' };
-        const newBalance = Math.max(0, pointsData.balance - pointsDifference);
-        
-        await AsyncStorage.setItem(pointsKey, JSON.stringify({
-          ...pointsData,
-          balance: newBalance,
-        }));
-        
-        setPoints(newBalance);
-        
-        // Synchroniser les points avec Firestore
-        if (currentUserId !== 'guest') {
-          await syncPointsToFirestore(currentUserId, newBalance, pointsData.lastClaimDate, totalPointsEarned);
+      if (arePointsEnabled()) {
+        const pointsDifference = newCost - oldCost;
+        if (pointsDifference !== 0) {
+          const pointsKey = getPointsKey();
+          const pointsRaw = await AsyncStorage.getItem(pointsKey);
+          const pointsData = pointsRaw ? JSON.parse(pointsRaw) : { balance: 0, lastClaimDate: '' };
+          const newBalance = Math.max(0, pointsData.balance - pointsDifference);
+          
+          await AsyncStorage.setItem(pointsKey, JSON.stringify({
+            ...pointsData,
+            balance: newBalance,
+          }));
+          
+          setPoints(newBalance);
+          
+          // Synchroniser les points avec Firestore
+          if (currentUserId !== 'guest') {
+            await syncPointsToFirestore(currentUserId, newBalance, pointsData.lastClaimDate, totalPointsEarned);
+          }
+          
+          console.log(`[Update] Points ajustés: ${pointsDifference > 0 ? '-' : '+'}${Math.abs(pointsDifference)} pts (ancien: ${oldCost}, nouveau: ${newCost}, nouveau solde: ${newBalance})`);
         }
-        
-        console.log(`[Update] Points ajustés: ${pointsDifference > 0 ? '-' : '+'}${Math.abs(pointsDifference)} pts (ancien: ${oldCost}, nouveau: ${newCost}, nouveau solde: ${newBalance})`);
       }
       
       // Synchroniser avec Firestore
@@ -1804,7 +1840,7 @@ export default function App() {
       {screen === 'home' && (
         <HomeScreen
           entries={entries}
-          onPressAdd={() => setScreen('add')}
+          onPressAdd={() => router.push('/ai-logger')}
           onDeleteEntry={handleDeleteEntry}
           onUpdateEntry={handleUpdateEntry}
           stats={stats}
@@ -1967,9 +2003,7 @@ function HomeScreen({
     return entry.items.reduce((sum, itemRef) => {
       const fi = allFoods.find(f => f.id === itemRef.foodId);
       if (!fi) return sum;
-      const multiplier = itemRef.multiplier || 1.0;
-      const baseCost = computeFoodPoints(fi);
-      const cost = Math.round(baseCost * Math.sqrt(multiplier));
+      const cost = getItemPointsCost(fi, itemRef);
       return sum + cost;
     }, 0);
   };
@@ -1980,9 +2014,7 @@ function HomeScreen({
     return entry.items.reduce((sum, itemRef) => {
       const fi = allFoods.find(f => f.id === itemRef.foodId);
       if (!fi) return sum;
-      const multiplier = itemRef.multiplier || 1.0;
-      const baseCost = computeFoodPoints(fi);
-      const cost = Math.round(baseCost * Math.sqrt(multiplier));
+      const cost = getItemPointsCost(fi, itemRef);
       return sum + cost;
     }, 0);
   };
@@ -2312,8 +2344,8 @@ function HomeScreen({
         }}
       />
       
-      {/* Budget Points Personnalisé */}
-      {userProfile && (
+      {/* Budget Points Personnalisé (masqué si points désactivés) */}
+      {userProfile && arePointsEnabled() && (
         <View style={styles.budgetBox}>
           <Text style={styles.budgetTitle}>💰 Ton Budget Points</Text>
           {weeklyCalTarget && (
@@ -2470,9 +2502,7 @@ function HomeScreen({
             <Text style={styles.todaySummaryText}>
               • {todayTotals.fat_g.toFixed(0)} / {targets.fat_g.toFixed(0)}g lipides ({((todayTotals.fat_g / targets.fat_g) * 100).toFixed(0)}%)
             </Text>
-            <Text style={styles.todaySummaryText}>
-              • Points restants : {points} pts
-            </Text>
+            {/* Points restants removed from summary */}
           </View>
           
           {/* Analyse de la faim avec contexte temporel */}
@@ -2541,7 +2571,7 @@ function HomeScreen({
                     <Text style={styles.smartRecName}>
                       {idx + 1}. {rec.item.name}
                     </Text>
-                    <Text style={styles.smartRecCost}>{rec.pointsCost} pts</Text>
+                    {/* Points cost removed from smart recommendations */}
                   </View>
                   <Text style={styles.smartRecReason}>💡 {rec.reason}</Text>
                   <Text style={styles.smartRecNutrition}>
@@ -2689,12 +2719,12 @@ function HomeScreen({
               const entryNutrition = item.items?.reduce((acc, itemRef) => {
                 const fi = allFoods.find(f => f.id === itemRef.foodId);
                 if (!fi) return acc;
-                const multiplier = itemRef.multiplier || 1.0;
+                const totals = getItemNutritionTotals(fi, itemRef);
                 return {
-                  calories: acc.calories + (fi.calories_kcal || 0) * multiplier,
-                  protein: acc.protein + (fi.protein_g || 0) * multiplier,
-                  carbs: acc.carbs + (fi.carbs_g || 0) * multiplier,
-                  fat: acc.fat + (fi.fat_g || 0) * multiplier,
+                  calories: acc.calories + totals.calories_kcal,
+                  protein: acc.protein + totals.protein_g,
+                  carbs: acc.carbs + totals.carbs_g,
+                  fat: acc.fat + totals.fat_g,
                 };
               }, { calories: 0, protein: 0, carbs: 0, fat: 0 }) || { calories: 0, protein: 0, carbs: 0, fat: 0 };
               
@@ -2761,16 +2791,7 @@ function HomeScreen({
                       🧈 {Math.round(entryNutrition.fat)}g lipides
                     </Text>
                   </View>
-                  {entryCost > 0 && !item.isCheatMeal && (
-                    <Text style={styles.historyItemCost}>
-                      -{entryCost} pts
-                    </Text>
-                  )}
-                  {item.isCheatMeal && (
-                    <Text style={styles.historyItemCostCheat}>
-                      🎉 Repas cheat (0 pts)
-                    </Text>
-                  )}
+                  {/* Points display removed: no points shown for entries */}
                   
                   {/* Items détaillés (si expanded et aujourd'hui) */}
                   {isToday && isExpanded && item.items && item.items.length > 0 && (
@@ -2946,12 +2967,12 @@ function AddEntryScreen({
       (acc, ref) => {
         const fi = allFoods.find((f) => f.id === ref.foodId);
         if (!fi) return acc;
-        const multiplier = ref.multiplier || 1.0;
+        const totals = getItemNutritionTotals(fi, ref);
         return {
-          protein_g: acc.protein_g + (fi.protein_g || 0) * multiplier,
-          carbs_g: acc.carbs_g + (fi.carbs_g || 0) * multiplier,
-          calories_kcal: acc.calories_kcal + (fi.calories_kcal || 0) * multiplier,
-          fat_g: acc.fat_g + (fi.fat_g || 0) * multiplier,
+          protein_g: acc.protein_g + totals.protein_g,
+          carbs_g: acc.carbs_g + totals.carbs_g,
+          calories_kcal: acc.calories_kcal + totals.calories_kcal,
+          fat_g: acc.fat_g + totals.fat_g,
         };
       },
       { protein_g: 0, carbs_g: 0, calories_kcal: 0, fat_g: 0 }
@@ -2961,10 +2982,7 @@ function AddEntryScreen({
   const pendingCost = items.reduce((sum, ref) => {
     const fi = allFoods.find((f) => f.id === ref.foodId);
     if (!fi) return sum;
-    const multiplier = ref.multiplier || 1.0;
-    const baseCost = computeFoodPoints(fi);
-    // Le coût augmente avec la portion (mais pas linéairement pour rester équitable)
-    const cost = Math.round(baseCost * Math.sqrt(multiplier));
+    const cost = getItemPointsCost(fi, ref);
     return sum + cost;
   }, 0);
 
@@ -3289,7 +3307,7 @@ function AddEntryScreen({
           </TouchableOpacity>
         ))}
       </View>
-      <Text style={styles.pointsHelper}>Points restants : {Math.max(0, points - pendingCost)} (coûts dynamiques selon l&apos;aliment)</Text>
+      {/* Points restants helper removed from add entry screen */}
       
       {/* Bouton Journée Cheat - Toujours visible */}
       {hasSubscriptionAccess !== null && (
@@ -3370,7 +3388,7 @@ function AddEntryScreen({
             {items.map((itemRef, idx) => {
               const fi = allFoods.find(f => f.id === itemRef.foodId);
               if (!fi) return null;
-              const multiplier = itemRef.multiplier || 1.0;
+              const totals = getItemNutritionTotals(fi, itemRef);
               return (
                 <View key={`${itemRef.foodId}-${idx}`} style={styles.selectedItem}>
                   <View style={styles.selectedItemInfo}>
@@ -3379,7 +3397,7 @@ function AddEntryScreen({
                       {itemRef.quantityHint || `${itemRef.portionGrams || 100}g`}
                     </Text>
                     <Text style={styles.selectedItemNutrition}>
-                      {Math.round((fi.calories_kcal || 0) * multiplier)} cal · {Math.round((fi.protein_g || 0) * multiplier)}g prot
+                      {Math.round(totals.calories_kcal)} cal · {Math.round(totals.protein_g)}g prot
                     </Text>
                   </View>
                   <TouchableOpacity
@@ -3405,17 +3423,18 @@ function AddEntryScreen({
           filteredMeals.map((qm) => {
             const totalCost = qm.items.reduce((sum, ref) => {
               const fi = allFoods.find((f) => f.id === ref.foodId);
-              return sum + (fi ? computeFoodPoints(fi as any) : 0);
+              return sum + (fi ? getItemPointsCost(fi as FoodItem, ref) : 0);
             }, 0);
           const macrosSum = qm.items.reduce(
             (acc, ref) => {
               const fi = allFoods.find((f) => f.id === ref.foodId);
               if (!fi) return acc;
+              const totals = getItemNutritionTotals(fi, ref);
               return {
-                protein_g: acc.protein_g + (fi.protein_g || 0),
-                carbs_g: acc.carbs_g + (fi.carbs_g || 0),
-                calories_kcal: acc.calories_kcal + (fi.calories_kcal || 0),
-                fat_g: acc.fat_g + (fi.fat_g || 0),
+                protein_g: acc.protein_g + totals.protein_g,
+                carbs_g: acc.carbs_g + totals.carbs_g,
+                calories_kcal: acc.calories_kcal + totals.calories_kcal,
+                fat_g: acc.fat_g + totals.fat_g,
               };
             },
             { protein_g: 0, carbs_g: 0, calories_kcal: 0, fat_g: 0 }
@@ -3442,7 +3461,7 @@ function AddEntryScreen({
               }}
             >
               <Text style={[styles.quickMealText, (!affordable || overTargets) && styles.quickChipTextDisabled]}>
-                {qm.name} · {totalCost} pts
+                {qm.name}
               </Text>
             </TouchableOpacity>
           );
